@@ -2,6 +2,7 @@ import logging
 from dataclasses import dataclass
 from enum import Enum
 
+import torch
 from einops import rearrange, repeat, unpack
 from jaxtyping import Float, Integer
 from torch import Tensor, nn
@@ -20,6 +21,17 @@ from ctx_to_lora.utils import (
 )
 
 logger = logging.getLogger()
+
+
+def _resolve_perceiver_attn_implementation() -> str:
+    """FlashAttention-2 requires Ampere (sm80) or newer; fall back to eager on older GPUs (e.g. T4)."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability(0)[0] < 8:
+        return "eager"
+    try:
+        import flash_attn  # noqa: F401
+    except ImportError:
+        return "eager"
+    return "flash_attention_2"
 
 
 class AGGREGATOR_TYPE(str, Enum):
@@ -112,7 +124,7 @@ class Perceiver(nn.Module):
             n_latents=n_latent_queries,
             intermediate_size_factor=4,
             hidden_size=output_size,
-            attn_implementation="flash_attention_2",
+            attn_implementation=_resolve_perceiver_attn_implementation(),
         )
         self.decoder_config = Idefics2PerceiverConfig(
             input_size=output_size,
@@ -122,7 +134,7 @@ class Perceiver(nn.Module):
             n_latents=n_output_queries,
             intermediate_size_factor=4,
             hidden_size=output_size,
-            attn_implementation="flash_attention_2",
+            attn_implementation=_resolve_perceiver_attn_implementation(),
         )
         self.perceiver = Idefics2Perceiver(self.config, self.decoder_config)
         self.iterative_mode = False

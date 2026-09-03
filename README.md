@@ -72,6 +72,7 @@ print(tokenizer.decode(outputs[0]))
 
 ### 🎮 Interactive Demo
 ```bash
+export CUDA_HOME="$HOME/.local/fake-cuda"
 uv run demo/app.py
 ```
 <div align="center">

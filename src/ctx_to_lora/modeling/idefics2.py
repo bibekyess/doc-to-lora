@@ -246,33 +246,36 @@ class Idefics2PerceiverAttention(nn.Module):
     def forward(
         self,
         latents: torch.Tensor,
-        context: torch.Tensor,
+        is_cross_attn: bool = True,
+        context: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
         past_key_value: tuple[torch.Tensor] | None = None,
         output_attentions: bool = False,
         use_cache: bool = False,
+        **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor | None, tuple[torch.Tensor] | None]:
         """
-        Runs Perceiver Self-Attention, with special (context, latents) appended along the `seq` dimension!
+        Eager (non-flash) Perceiver attention. Mirrors `Idefics2PerceiverFlashAttention2.forward`'s
+        cross- vs self-attention selection, but computes standard batched scaled-dot-product attention
+        instead of calling into the flash-attn varlen kernels (which require Ampere or newer GPUs).
 
         Args:
             latents (`torch.Tensor`): Tensor of shape [bsz, n_latents, embed_dim] representing fixed length latents to compress to.
-            context (`torch.Tensor`): Tensor of shape [bsz, seq, embed_dim] representing long-form context to resample.
-            attention_mask (`torch.Tensor`, *optional*): Tensor of shape [bsz, 1, seq, n_latents] representing attention mask.
-            position_ids (`torch.LongTensor`, *optional*): Tensor of shape [bsz, seq] representing position indices of each input token.
+            is_cross_attn (`bool`): If `True`, attend to `context`; otherwise self-attend over `latents`.
+            context (`torch.Tensor`, *optional*): Tensor of shape [bsz, seq, embed_dim] representing long-form context to resample.
+            attention_mask (`torch.Tensor`, *optional*): Additive 4D mask of shape [bsz, 1, n_latents, kv_seq_len].
             past_key_value (`Tuple[torch.Tensor]`, *optional*): Tuple of tensors containing cached key and value states.
             output_attentions (`bool`, *optional*, defaults to `False`): Whether to return attention weights.
             use_cache (`bool`, *optional*, defaults to `False`): Whether to use past_key_value for caching.
         """
         bsz, q_len, _ = latents.size()
-        kv_seq_len = q_len + context.size()[1]
-
-        hidden_states = torch.concat([context, latents], dim=-2)
+        kv_inp = context if is_cross_attn else latents
+        kv_seq_len = kv_inp.size(1)
 
         query_states = self.q_proj(latents)
-        key_states = self.k_proj(hidden_states)
-        value_states = self.v_proj(hidden_states)
+        key_states = self.k_proj(kv_inp)
+        value_states = self.v_proj(kv_inp)
 
         query_states = query_states.view(
             bsz, q_len, self.num_heads, self.head_dim
@@ -306,11 +309,7 @@ class Idefics2PerceiverAttention(nn.Module):
             )
 
         if attention_mask is not None:
-            if attention_mask.size() != (bsz, 1, q_len, kv_seq_len):
-                raise ValueError(
-                    f"Attention mask should be of size {(bsz, 1, q_len, kv_seq_len)}, but is {attention_mask.size()}"
-                )
-
+            # attention_mask is broadcastable (bsz, 1, q_len, kv_seq_len) -> (bsz, num_heads, q_len, kv_seq_len)
             attn_weights = attn_weights + attention_mask
 
         # upcast attention to fp32
@@ -448,7 +447,7 @@ class Idefics2PerceiverFlashAttention2(Idefics2PerceiverAttention):
 
 
 IDEFICS2_PERCEIVER_ATTENTION_CLASSES = {
-    # "eager": Idefics2PerceiverAttention,
+    "eager": Idefics2PerceiverAttention,
     "flash_attention_2": Idefics2PerceiverFlashAttention2,
 }
 
@@ -612,7 +611,10 @@ class Idefics2PerceiverResampler(Idefics2PreTrainedModel):
         self.layernorm = Idefics2RMSNorm(self.hidden_size, eps=self.rms_norm_eps)
 
         self._use_flash_attention_2 = config._attn_implementation == "flash_attention_2"
-        assert self._use_flash_attention_2
+        assert config._attn_implementation in ("flash_attention_2", "eager"), (
+            f"Unsupported attn_implementation for Idefics2PerceiverResampler: "
+            f"{config._attn_implementation}"
+        )
 
     def forward(
         self,
@@ -628,6 +630,29 @@ class Idefics2PerceiverResampler(Idefics2PreTrainedModel):
             bsz = torch.where(position_ids == 0, 1, 0).sum()
 
         latents = self.latents_q.unsqueeze(0).expand((bsz, *self.latents_q.size()))
+
+        if not self._use_flash_attention_2:
+            # Eager path: standard batched attention, no flash-attn varlen packing/unpadding.
+            cross_attn_mask = (
+                _prepare_4d_attention_mask(
+                    attention_mask, latents.dtype, tgt_len=self.n_latents
+                )
+                if attention_mask is not None
+                else None
+            )
+            compressed_context = latents
+            for layer in self.layers:
+                layer_outputs = layer(
+                    latents=compressed_context,
+                    context=context,
+                    attention_mask=cross_attn_mask if layer.is_cross_attn else None,
+                    past_key_value=None,
+                    output_attentions=False,
+                    use_cache=False,
+                )
+                compressed_context = layer_outputs[0]
+            compressed_context = self.layernorm(compressed_context)
+            return compressed_context
 
         attention_mask = (
             _prepare_4d_attention_mask(

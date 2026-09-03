@@ -89,7 +89,7 @@ def load_checkpoint(
         modulated_model = ModulatedPretrainedModel.from_state_dict(
             state_dict,
             train=False,
-            use_flash_attn=True,
+            use_flash_attn=False,
             use_sequence_packing=False,
         )
         modulated_model = modulated_model.to(device).to(torch.bfloat16)
